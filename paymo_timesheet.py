@@ -95,6 +95,23 @@ class PaymoClient:
                 console.print(f"[red]API Error: {e}[/red]")
                 if hasattr(e.response, 'text'):
                     console.print(f"[red]Response: {e.response.text}[/red]")
+            # In MCP mode the console is silenced, so the Paymo error body
+            # (e.g. "'...' is more than 255 characters long") was lost and the
+            # tool failed with an opaque "Error executing tool". Re-raise with
+            # Paymo's message attached so it reaches the caller.
+            detail = ''
+            try:
+                detail = e.response.json().get('message', '') or e.response.text[:500]
+            except ValueError:
+                detail = (e.response.text or '')[:500]
+            if detail:
+                err = requests.exceptions.HTTPError(
+                    f"Paymo API {e.response.status_code} on {method} {endpoint}: {detail}",
+                    response=e.response,
+                )
+                if hasattr(e, 'retry_after'):
+                    err.retry_after = e.retry_after
+                raise err from e
             raise
         except requests.exceptions.RequestException as e:
             console.print(f"[red]Request failed: {e}[/red]")
@@ -198,13 +215,16 @@ class PaymoClient:
         response = self._request('PUT', f'entries/{entry_id}', json=kwargs)
         return response.get('entries', [response])[0] if 'entries' in response else response
 
-    def create_task(self, project_id: int, name: str, billable: bool = True) -> Dict:
+    def create_task(self, project_id: int, name: str, billable: bool = True,
+                    price_per_hour: Optional[float] = None) -> Dict:
         """Create a new task in a project"""
         data = {
             'project_id': project_id,
             'name': name,
             'billable': billable
         }
+        if price_per_hour is not None:
+            data['price_per_hour'] = price_per_hour
         response = self._request('POST', 'tasks', json=data)
         return response
 
@@ -1997,12 +2017,19 @@ if MCP_AVAILABLE:
             name: Full name of the contact
             position: Role/title (e.g. "Billing Coordinator")
             phone: Phone number
-            notes: Free-form notes stored on the contact
+            notes: Free-form notes stored on the contact (Paymo max 255 chars)
             is_main: Mark as the client's main contact (default False)
 
         Returns:
             Created contact: id, client_id, name, email, position, is_main
         """
+        client_id = int(client_id)
+        for field, val in (('notes', notes), ('position', position), ('name', name)):
+            if val and len(val) > 255:
+                raise ValueError(
+                    f"{field} is {len(val)} chars; Paymo limits contact {field} to 255. Shorten it."
+                )
+
         config = load_config()
         api_key = config.get('api_key')
         if not api_key:
@@ -2306,7 +2333,9 @@ if MCP_AVAILABLE:
             'id': t.get('id'),
             'name': t.get('name'),
             'description': t.get('description', ''),
-            'billable': t.get('billable', True)
+            'billable': t.get('billable', True),
+            # Only used when the project's hourly_billing_mode is "task"
+            'price_per_hour': t.get('price_per_hour'),
         } for t in tasks]
 
     @mcp.tool()
@@ -2333,7 +2362,8 @@ if MCP_AVAILABLE:
     def create_paymo_task(
         project_id: int,
         name: str,
-        billable: bool = True
+        billable: bool = True,
+        price_per_hour: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Create a new task in a Paymo project
@@ -2342,9 +2372,14 @@ if MCP_AVAILABLE:
             project_id: Paymo project ID
             name: Task name (e.g., "Document Review")
             billable: Whether task is billable (default: True)
+            price_per_hour: Task hourly rate. Required in practice when the
+                project's hourly_billing_mode is "task" (e.g. separate
+                consulting vs. testimony rates); ignored in "project" mode.
         """
         # Convert parameters to proper types (MCP may pass strings)
         project_id = int(project_id)
+        if price_per_hour is not None:
+            price_per_hour = float(price_per_hour)
 
         config = load_config()
         api_key = config.get('api_key')
@@ -2352,14 +2387,15 @@ if MCP_AVAILABLE:
             raise ValueError("API key not configured")
 
         client = PaymoClient(api_key)
-        result = client.create_task(project_id, name, billable)
+        result = client.create_task(project_id, name, billable, price_per_hour)
         t = result.get('tasks', [{}])[0] if 'tasks' in result else result
 
         return {
             'id': t.get('id'),
             'name': t.get('name'),
             'project_id': t.get('project_id'),
-            'billable': t.get('billable')
+            'billable': t.get('billable'),
+            'price_per_hour': t.get('price_per_hour'),
         }
 
     @mcp.tool()
