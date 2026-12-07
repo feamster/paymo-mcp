@@ -157,18 +157,17 @@ class PaymoClient:
 
     def get_tasks(self, project_id: Optional[int] = None, user_id: Optional[int] = None, search: Optional[str] = None) -> List[Dict]:
         """List tasks, optionally filtered by project, user, and name prefix"""
-        endpoint = "tasks"
         filters = []
         if project_id:
             filters.append(f"project_id={project_id}")
         if user_id:
             filters.append(f"user_id={user_id}")
         if search:
-            filters.append(f'name like "{search}%"')
-        if filters:
-            endpoint += "?where=" + " and ".join(filters)
+            escaped = search.replace('\\', '\\\\').replace('"', '\\"')
+            filters.append(f'name like "{escaped}%"')
+        params = {'where': ' and '.join(filters)} if filters else None
 
-        response = self._request('GET', endpoint)
+        response = self._request('GET', 'tasks', params=params)
         return response.get('tasks', [])
 
     def get_entries(self, start_date: Optional[str] = None, end_date: Optional[str] = None, user_id: Optional[int] = None) -> List[Dict]:
@@ -2339,7 +2338,7 @@ if MCP_AVAILABLE:
         Args:
             project_id: Paymo project ID
             user_id: Optional user ID filter
-            search: Optional name prefix filter (e.g. "Ski" matches "Skiing", "Skills")
+            search: Optional case-insensitive name prefix filter (e.g. "ski" matches "Skiing", "Skills")
         """
         # Convert parameters to proper types (MCP may pass strings)
         project_id = int(project_id)
