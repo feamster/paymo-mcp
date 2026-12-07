@@ -64,9 +64,12 @@ Configuration is split between non-sensitive settings and auth:
       "project_id": 12345,
       "task_id": 67890
     }
-  }
+  },
+  "user_id": 12345
 }
 ```
+
+`user_id` (optional) limits entry listings to one Paymo user on shared accounts; omit it to list everyone's entries.
 
 **`~/.mcp-auth/paymo/auth.json`** (sensitive, sync separately):
 ```json

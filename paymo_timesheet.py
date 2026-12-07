@@ -155,16 +155,23 @@ class PaymoClient:
         response = self._request('GET', endpoint)
         return response.get('projects', [])
 
-    def get_tasks(self, project_id: Optional[int] = None) -> List[Dict]:
-        """List tasks, optionally filtered by project"""
+    def get_tasks(self, project_id: Optional[int] = None, user_id: Optional[int] = None, search: Optional[str] = None) -> List[Dict]:
+        """List tasks, optionally filtered by project, user, and name prefix"""
         endpoint = "tasks"
+        filters = []
         if project_id:
-            endpoint += f"?where=project_id={project_id}"
+            filters.append(f"project_id={project_id}")
+        if user_id:
+            filters.append(f"user_id={user_id}")
+        if search:
+            filters.append(f'name like "{search}%"')
+        if filters:
+            endpoint += "?where=" + " and ".join(filters)
 
         response = self._request('GET', endpoint)
         return response.get('tasks', [])
 
-    def get_entries(self, start_date: Optional[str] = None, end_date: Optional[str] = None) -> List[Dict]:
+    def get_entries(self, start_date: Optional[str] = None, end_date: Optional[str] = None, user_id: Optional[int] = None) -> List[Dict]:
         """List time entries within date range"""
         endpoint = "entries"
 
@@ -176,7 +183,10 @@ class PaymoClient:
             start_iso = start_dt.strftime('%Y-%m-%dT00:00:00Z')
             end_iso = end_dt.strftime('%Y-%m-%dT23:59:59Z')
 
-            endpoint += f'?where=time_interval in ("{start_iso}","{end_iso}")'
+            if user_id:
+                endpoint += f'?where=time_interval in ("{start_iso}","{end_iso}") and user_id={user_id}'
+            else:
+                endpoint += f'?where=time_interval in ("{start_iso}","{end_iso}")'
 
         response = self._request('GET', endpoint)
         return response.get('entries', [])
@@ -1685,7 +1695,8 @@ def load_config() -> Dict:
     # Start with defaults
     config = {
         'timezone': 'America/Chicago',
-        'projects': {}
+        'projects': {},
+        'user_id': None
     }
 
     # Load non-sensitive config. Optional: defaults above are a complete config.
@@ -1764,19 +1775,20 @@ def list_tasks(project_id: int):
 @cli.command()
 @click.option('--start', help='Start date (YYYY-MM-DD)')
 @click.option('--end', help='End date (YYYY-MM-DD)')
-def list_entries(start: str, end: str):
+@click.option('--user-id', type=int, default=None, help='Paymo user ID (overrides config)')
+def list_entries(start: str, end: str, user_id: Optional[int]):
     """List time entries for a date range"""
     config = load_config()
     api_key = config.get('api_key') or click.prompt('Paymo API Key', hide_input=True)
-
     client = PaymoClient(api_key)
-    entries = client.get_entries(start, end)
+    entries = client.get_entries(start, end, user_id=user_id or config.get('user_id'))
 
     table = Table(title=f"Time Entries ({start} to {end})")
     table.add_column("ID", style="cyan")
     table.add_column("Date", style="magenta")
     table.add_column("Duration", style="green")
     table.add_column("Description", style="white")
+    table.add_column("User", style="yellow")
 
     total_seconds = 0
 
@@ -1797,9 +1809,11 @@ def list_entries(start: str, end: str):
         minutes = int((duration_sec % 3600) / 60)
         duration_str = f"{hours}:{minutes:02d}"
 
-        description = entry.get('description', '')[:50]
+        description = (entry.get('description') or '')[:50]
+        user = entry.get('user_id', '')
+        user_str = f"{user}" if user else "Unknown"
 
-        table.add_row(entry_id, date, duration_str, description)
+        table.add_row(entry_id, date, duration_str, description, user_str)
 
     console.print(table)
 
@@ -2314,8 +2328,19 @@ if MCP_AVAILABLE:
         }
 
     @mcp.tool()
-    def list_paymo_tasks(project_id: int) -> List[Dict[str, Any]]:
-        """List tasks for a specific Paymo project with essential details only"""
+    def list_paymo_tasks(
+        project_id: int,
+        user_id: Optional[int] = None,
+        search: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """
+        List tasks for a specific Paymo project with essential details only
+
+        Args:
+            project_id: Paymo project ID
+            user_id: Optional user ID filter
+            search: Optional name prefix filter (e.g. "Ski" matches "Skiing", "Skills")
+        """
         # Convert parameters to proper types (MCP may pass strings)
         project_id = int(project_id)
 
@@ -2325,7 +2350,7 @@ if MCP_AVAILABLE:
             raise ValueError("API key not configured")
 
         client = PaymoClient(api_key)
-        tasks = client.get_tasks(project_id)
+        tasks = client.get_tasks(project_id, user_id=user_id, search=search)
 
         # Return only essential fields to minimize context usage
         # Include description since it's often empty but useful when present
@@ -3928,7 +3953,8 @@ if MCP_AVAILABLE:
         start_date: str,
         end_date: str,
         project_id: Optional[int] = None,
-        billed: Optional[bool] = None
+        billed: Optional[bool] = None,
+        user_id: Optional[int] = None
     ) -> List[Dict[str, Any]]:
         """
         List time entries with optional filters
@@ -3938,6 +3964,7 @@ if MCP_AVAILABLE:
             end_date: End date (YYYY-MM-DD)
             project_id: Optional project filter
             billed: Optional filter - True for billed, False for unbilled, None for all
+            user_id: Optional user ID filter (overrides config user_id)
 
         Returns:
             List of time entries with task names, durations, descriptions
@@ -3948,9 +3975,10 @@ if MCP_AVAILABLE:
             raise ValueError("API key not configured")
 
         client = PaymoClient(api_key)
+        user_id = int(user_id) if user_id is not None else config.get('user_id')
 
         # Get entries
-        entries = client.get_entries(start_date, end_date)
+        entries = client.get_entries(start_date, end_date, user_id=user_id)
 
         # Filter by project if specified
         if project_id is not None:
@@ -4013,6 +4041,7 @@ if MCP_AVAILABLE:
                 'project_id': entry.get('project_id'),
                 'task_id': task_id,
                 'task_name': task_name,
+                'user_id':  entry.get('user_id'),
                 'date': entry.get('date', ''),
                 'start_time': entry.get('start_time', ''),
                 'end_time': entry.get('end_time', ''),
