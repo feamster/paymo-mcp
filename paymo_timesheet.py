@@ -22,6 +22,27 @@ from rich import print as rprint
 import click
 import io
 
+
+def _local_entry_date(entry: dict, tz: str = 'America/Chicago') -> str:
+    """Entry date (YYYY-MM-DD) in local time.
+
+    Paymo stores start_time in UTC, so slicing its first 10 chars gives the
+    UTC date: an entry starting after ~6pm CT prints as the next day while
+    its HH:MM is shown in CT. Derive the date from the localized start.
+    Falls back to the entry's own 'date' field (date-only entries).
+    """
+    st = entry.get('start_time')
+    if st:
+        try:
+            dt = dateparser.parse(st)
+            if dt:
+                local_tz = pytz.timezone(tz)
+                dt = dt.astimezone(local_tz) if dt.tzinfo else pytz.utc.localize(dt).astimezone(local_tz)
+                return dt.strftime('%Y-%m-%d')
+        except Exception:
+            pass
+    return entry.get('date', '') or ''
+
 # When running as MCP server, disable all console output to avoid filling Claude's context
 # Claude Desktop captures stderr output and includes it in the conversation
 _is_mcp_mode = len(sys.argv) > 1 and sys.argv[1] == 'mcp'
@@ -180,6 +201,22 @@ class PaymoClient:
 
         response = self._request('GET', endpoint)
         return response.get('entries', [])
+
+    def get_entries_local(self, start_date: str, end_date: str,
+                          tz: str = 'America/Chicago') -> List[Dict]:
+        """Entries whose LOCAL start date is in [start_date, end_date].
+
+        Paymo stores and filters entries by UTC, so get_entries('2026-11-01',
+        '2026-11-30') silently drops a Nov 30 9pm-CT entry (stored Dec 1 UTC)
+        and pulls in an Oct 31 evening one. Fetch one extra day each side and
+        filter on the localized start date. Use this for anything that
+        means "the month/day as Nick worked it".
+        """
+        pad = timedelta(days=1)
+        fs = (datetime.strptime(start_date, '%Y-%m-%d') - pad).strftime('%Y-%m-%d')
+        fe = (datetime.strptime(end_date, '%Y-%m-%d') + pad).strftime('%Y-%m-%d')
+        return [e for e in self.get_entries(fs, fe)
+                if start_date <= _local_entry_date(e, tz) <= end_date]
 
     def create_entry(self, task_id: int, **kwargs) -> Dict:
         """
@@ -756,9 +793,7 @@ class PaymoClient:
         # Sort entries by date and time (chronological in local timezone)
         def get_entry_sort_key(entry):
             # Get the date
-            entry_date = entry.get('date', '')
-            if not entry_date and entry.get('start_time'):
-                entry_date = entry.get('start_time', '')[:10]
+            entry_date = _local_entry_date(entry)
 
             # Get start time in local timezone for proper sorting
             start_time_sort = '00:00'
@@ -822,7 +857,7 @@ class PaymoClient:
                     entry_hours = (end - start).total_seconds() / 3600
             total_hours += round(entry_hours, 2)
 
-            entry_date_str = entry.get('date') or (entry.get('start_time', '')[:10] if entry.get('start_time') else '')
+            entry_date_str = _local_entry_date(entry)
             if entry_date_str:
                 if not earliest_date or entry_date_str < earliest_date:
                     earliest_date = entry_date_str
@@ -908,9 +943,7 @@ class PaymoClient:
                 duration_hours = (end - start).total_seconds() / 3600 if start and end else 0
 
             # Extract date
-            entry_date = entry.get('date', '')
-            if not entry_date and entry.get('start_time'):
-                entry_date = entry.get('start_time', '')[:10]
+            entry_date = _local_entry_date(entry)
 
             # Format times as HH:MM (local time, extracted from ISO)
             start_time_str = ''
@@ -1013,9 +1046,7 @@ class PaymoClient:
 
         # Sort entries by date and time (chronological in local timezone)
         def get_entry_sort_key(entry):
-            entry_date = entry.get('date', '')
-            if not entry_date and entry.get('start_time'):
-                entry_date = entry.get('start_time', '')[:10]
+            entry_date = _local_entry_date(entry)
             start_time_sort = '00:00'
             if entry.get('start_time'):
                 try:
@@ -1220,7 +1251,7 @@ class PaymoClient:
         import time
 
         # Get all entries for date range
-        entries = self.get_entries(start_date, end_date)
+        entries = self.get_entries_local(start_date, end_date)
 
         # Filter by project if specified
         if project_id:
@@ -1298,9 +1329,7 @@ class PaymoClient:
                 duration_hours = (end - start).total_seconds() / 3600 if start and end else 0
 
             # Extract date from start_time if date field is empty
-            entry_date = entry.get('date', '')
-            if not entry_date and entry.get('start_time'):
-                entry_date = entry.get('start_time', '')[:10]
+            entry_date = _local_entry_date(entry)
 
             writer.writerow([
                 entry_date,
@@ -1770,7 +1799,7 @@ def list_entries(start: str, end: str):
     api_key = config.get('api_key') or click.prompt('Paymo API Key', hide_input=True)
 
     client = PaymoClient(api_key)
-    entries = client.get_entries(start, end)
+    entries = client.get_entries_local(start, end)
 
     table = Table(title=f"Time Entries ({start} to {end})")
     table.add_column("ID", style="cyan")
@@ -2631,7 +2660,7 @@ if MCP_AVAILABLE:
 
         # Pull entries and filter to the project. Match export_paymo_timesheet's
         # date+project semantics so both tools return the same row set.
-        entries = client.get_entries(start_date, end_date)
+        entries = client.get_entries_local(start_date, end_date)
         entries = [e for e in entries if e.get('project_id') == project_id]
         if not include_billed:
             entries = [e for e in entries if not e.get('billed')]
@@ -3229,8 +3258,9 @@ if MCP_AVAILABLE:
                 "pass rate_override"
             )
 
-        # Fetch entries for the window and filter to this project.
-        entries = client.get_entries(start_date, end_date)
+        # Fetch entries for the window (local CT dates; see get_entries_local)
+        # and filter to this project.
+        entries = client.get_entries_local(start_date, end_date)
         entries = [e for e in entries if e.get('project_id') == project_id]
         if include_unbilled_only:
             entries = [e for e in entries if not e.get('billed')]
@@ -3949,8 +3979,8 @@ if MCP_AVAILABLE:
 
         client = PaymoClient(api_key)
 
-        # Get entries
-        entries = client.get_entries(start_date, end_date)
+        # Get entries (by local CT date, not UTC)
+        entries = client.get_entries_local(start_date, end_date)
 
         # Filter by project if specified
         if project_id is not None:
@@ -4162,7 +4192,7 @@ if MCP_AVAILABLE:
         projects = client.get_projects()
 
         # Get all unbilled entries (without fetching task names - more efficient)
-        all_entries = client.get_entries(start_date, end_date)
+        all_entries = client.get_entries_local(start_date, end_date)
         unbilled_entries = [e for e in all_entries if not e.get('billed', False)]
 
         # Aggregate by project
