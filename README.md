@@ -28,7 +28,8 @@ which installs any changed dependencies on the next start. Credentials live in `
 - ✅ **Project & Task Discovery**: List and search projects/tasks by name
 - ✅ **Invoice Timesheet Export**: Generate CSV timesheets for specific invoices
 - ✅ **Invoice Creation** (`create_paymo_invoice`): Roll a project's unbilled entries into a Paymo invoice, grouped by task, with a `dry_run` preview and automatic entry↔invoice-item linkage
-- ✅ **Invoice Updates** (`update_paymo_invoice`): Edit status, dates, header/footer text, or project association on an existing invoice
+- ✅ **Invoice Updates** (`update_paymo_invoice`): Edit status, dates, header/footer text, project association, or line items on an existing invoice
+- ✅ **Client Updates** (`update_paymo_client`): Change a client's payment terms (`due_interval`, days), name, email, address, or active flag
 - ✅ **Clickable Dropbox Footer Links** (`generate_invoice_footer_with_share_links`): Mint Dropbox share URLs for timesheet/CSV files and splice a clickable "Timesheet Documentation" block into an invoice's footer (idempotent, preserves existing bank-routing block)
 - ⚠️ **Invoice Send Preview** (`preview_paymo_invoice_send`): Paymo's REST API has **no send endpoint** — sending must happen through the Paymo web UI. This tool returns everything needed to eyeball an invoice (recipient, amount, PDF link, warnings) before clicking Send in the web app
 - ✅ **Glimpse CSV Export** (`export_glimpse_timesheet`): Emit the exact `Date, Duration Hours, Comment, Project Code, Billable` template that Client K matters submit through the Glimpse portal
@@ -267,7 +268,7 @@ Get outstanding invoices from the last 7 days.
 
 **Returns:** List of recent invoices with status "sent" or "viewed".
 
-#### `update_paymo_invoice(invoice_number, status=None, date=None, due_date=None, notes=None, title=None, bill_to=None, company_info=None, footer=None, currency=None, project_id=None)`
+#### `update_paymo_invoice(invoice_number, status=None, date=None, due_date=None, notes=None, title=None, bill_to=None, company_info=None, footer=None, currency=None, project_id=None, item_edits=None, item_text_replace=None)`
 Update fields on an existing Paymo invoice. Pass only the fields you want to change.
 
 **Args:**
@@ -283,6 +284,9 @@ Update fields on an existing Paymo invoice. Pass only the fields you want to cha
 **Common uses:**
 - Mark paid after bank reconciliation: `update_paymo_invoice("INV-...", status="paid")`
 - Fix an invoice whose Project column renders empty: `update_paymo_invoice("INV-...", project_id=1234567)`
+- Fix line text after a task rename: `update_paymo_invoice("INV-...", item_text_replace={"Old Task": "New Task"})`
+- Edit one line: `update_paymo_invoice("INV-...", item_edits=[{"seq": 1, "item": "New title"}])`. Paymo replaces the whole item list on PUT, so the tool sends every existing item id back; untouched lines are kept
+- Net-30 terms for a client (new invoices without a due_date get date + 30): `update_paymo_client(client_id, due_interval=30)`
 
 #### `generate_invoice_footer_with_share_links(invoice_number, timesheet_paths, glimpse_csv_paths=None, heading="Timesheet Documentation", apply=True)`
 Mint Dropbox share URLs for timesheet/CSV files inside `~/Dropbox` and splice a clickable "Timesheet Documentation" block into an invoice's footer. Renders as `<a href>` anchor tags → PDF link annotations in the exported invoice.

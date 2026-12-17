@@ -437,6 +437,67 @@ class PaymoClient:
             'GET', f'invoices/{invoice_id}?include=invoiceitems'
         ).get('invoices', [{}])[0]
 
+    def edit_invoice_items(self, invoice_id: int,
+                           edits: Optional[List[Dict]] = None,
+                           text_replace: Optional[Dict[str, str]] = None) -> Dict:
+        """Change existing line items in place (title, description, qty, price).
+
+        `edits`: dicts naming an item by `id` or `seq`, plus any of `item`
+        (line title), `description`, `quantity`, `price_unit`.
+        `text_replace`: {old: new} substitutions applied to every item's
+        title and description (e.g. a renamed task in the per-task list).
+
+        Paymo has no single-item endpoint and a PUT with `items` replaces
+        the whole list, so every current item id is sent back; untouched
+        items carry only their id. Raises if an edit names no existing item
+        or nothing would change. Returns the refreshed invoice with
+        `invoiceitems`.
+        """
+        current = self._request(
+            'GET', f'invoices/{invoice_id}?include=invoiceitems'
+        ).get('invoices', [{}])[0]
+        existing = current.get('invoiceitems') or []
+        by_id = {it['id']: it for it in existing}
+        by_seq = {it.get('seq'): it for it in existing}
+        changes: Dict[int, Dict[str, Any]] = {}
+
+        for old, new in (text_replace or {}).items():
+            for it in existing:
+                for field in ('item', 'description'):
+                    text = changes.get(it['id'], {}).get(field, it.get(field))
+                    if text and old in text:
+                        changes.setdefault(it['id'], {})[field] = text.replace(old, new)
+
+        allowed = ('item', 'description', 'quantity', 'price_unit')
+        for e in edits or []:
+            target = by_id.get(e.get('id')) if e.get('id') is not None else by_seq.get(e.get('seq'))
+            if target is None:
+                raise ValueError(
+                    f"No line item with id/seq {e.get('id', e.get('seq'))!r} on invoice "
+                    f"{invoice_id}. Items: "
+                    + ', '.join(f"id={it['id']} seq={it.get('seq')} {it.get('item')!r}" for it in existing)
+                )
+            fields = {k: v for k, v in e.items() if k in allowed}
+            if not fields:
+                raise ValueError(f"Edit {e!r} changes nothing; give one of {allowed}")
+            changes.setdefault(target['id'], {}).update(fields)
+
+        if not changes:
+            raise ValueError("No line item would change (text not found / no edits).")
+
+        items = [{'id': it['id'], **changes.get(it['id'], {})} for it in existing]
+        self._request('PUT', f'invoices/{invoice_id}', json={'items': items})
+        return self._request(
+            'GET', f'invoices/{invoice_id}?include=invoiceitems'
+        ).get('invoices', [{}])[0]
+
+    def update_client(self, client_id: int, **kwargs) -> Dict:
+        """PUT /clients/{id} with the given fields; returns the client."""
+        response = self._request('PUT', f'clients/{client_id}', json=kwargs)
+        if 'clients' in response:
+            return response['clients'][0]
+        return response
+
     def sync_linked_projects_amount(self, invoice_id: int) -> Optional[float]:
         """Set options.linked_projects[].amount to the invoice's stored total.
 
@@ -2158,6 +2219,57 @@ if MCP_AVAILABLE:
         }
 
     @mcp.tool()
+    def update_paymo_client(
+        client_id: int,
+        due_interval: Optional[int] = None,
+        name: Optional[str] = None,
+        email: Optional[str] = None,
+        address: Optional[str] = None,
+        active: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """
+        Update a Paymo client. Pass only the fields to change.
+
+        `due_interval` is the client's payment terms in days: Paymo sets a
+        new invoice's due date to invoice date + due_interval whenever no
+        due_date is passed (the account default applies only to clients
+        without one). E.g. 30 for net-30.
+
+        Returns: id, name, email, active, due_interval, updated_fields.
+        """
+        fields: Dict[str, Any] = {}
+        if due_interval is not None:
+            if int(due_interval) < 0:
+                raise ValueError("due_interval must be >= 0 days")
+            fields['due_interval'] = int(due_interval)
+        if name is not None:
+            fields['name'] = name
+        if email is not None:
+            fields['email'] = email
+        if address is not None:
+            fields['address'] = address
+        if active is not None:
+            fields['active'] = active
+        if not fields:
+            raise ValueError("Nothing to update: pass due_interval, name, email, address or active.")
+
+        config = load_config()
+        api_key = config.get('api_key')
+        if not api_key:
+            raise ValueError("API key not configured in ~/.mcp-auth/paymo/auth.json")
+        client = PaymoClient(api_key)
+        client.update_client(client_id, **fields)
+        c = client._request('GET', f'clients/{client_id}').get('clients', [{}])[0]
+        return {
+            'id': c.get('id'),
+            'name': c.get('name'),
+            'email': c.get('email'),
+            'active': c.get('active'),
+            'due_interval': c.get('due_interval'),
+            'updated_fields': list(fields.keys()),
+        }
+
+    @mcp.tool()
     def list_paymo_projects(include_inactive: bool = False) -> List[Dict[str, Any]]:
         """
         List Paymo projects with essential details only
@@ -2833,10 +2945,20 @@ if MCP_AVAILABLE:
         footer: Optional[str] = None,
         currency: Optional[str] = None,
         project_id: Optional[int] = None,
+        item_edits: Optional[List[Dict[str, Any]]] = None,
+        item_text_replace: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         """
         Update fields on an existing Paymo invoice. Pass only the fields
         you want to change.
+
+        Line items: `item_text_replace={"HAR Analysis": "Correspondence"}`
+        rewrites that text in every line title and description (e.g. after a
+        task rename, since descriptions carry the per-task breakdown).
+        `item_edits=[{"seq": 1, "item": "...", "description": "...",
+        "quantity": 1.5, "price_unit": 650}]` edits one item by `seq` or
+        `id`. Other items are kept unchanged; if quantity or price changes,
+        the linked-project amount is resynced to the new total.
 
         Most common use: `status="paid"` after reconciling payment from a
         bank statement. Valid statuses: draft, sent, viewed, paid, void.
@@ -2896,11 +3018,13 @@ if MCP_AVAILABLE:
         if currency is not None:
             payload['currency'] = currency
 
-        if not payload and project_id is None:
+        has_item_changes = bool(item_edits) or bool(item_text_replace)
+        if not payload and project_id is None and not has_item_changes:
             raise ValueError(
                 "No fields provided to update. Pass at least one of: "
                 "status, date, due_date, notes, title, bill_to, "
-                "company_info, footer, currency, project_id."
+                "company_info, footer, currency, project_id, item_edits, "
+                "item_text_replace."
             )
 
         config = load_config()
@@ -2912,6 +3036,20 @@ if MCP_AVAILABLE:
         invoice = client.find_invoice_by_number(invoice_number)
         if not invoice:
             raise ValueError(f"Invoice not found: {invoice_number}")
+
+        items_out = None
+        if has_item_changes:
+            refreshed = client.edit_invoice_items(
+                invoice['id'], edits=item_edits, text_replace=item_text_replace
+            )
+            items_out = [
+                {k: it.get(k) for k in ('id', 'seq', 'item', 'description',
+                                         'quantity', 'price_unit')}
+                for it in (refreshed.get('invoiceitems') or [])
+            ]
+            if any(k in e for e in (item_edits or [])
+                   for k in ('quantity', 'price_unit')) and project_id is None:
+                client.sync_linked_projects_amount(invoice['id'])
 
         if project_id is not None:
             payload['project_id'] = int(project_id)
@@ -2931,10 +3069,16 @@ if MCP_AVAILABLE:
             # persists.
             payload['linked_projects'] = opts['linked_projects']
 
-        updated = client.update_invoice(invoice['id'], **payload)
+        if payload:
+            updated = client.update_invoice(invoice['id'], **payload)
+        else:
+            updated = client.get_invoice(invoice['id'])
+        updated_fields = list(payload.keys())
+        if has_item_changes:
+            updated_fields.append('items')
         # Trim to the fields callers actually use so we don't dump the
         # full invoice payload into context.
-        return {
+        result = {
             'id': updated.get('id'),
             'number': updated.get('number'),
             'client_id': updated.get('client_id'),
@@ -2944,8 +3088,11 @@ if MCP_AVAILABLE:
             'status': updated.get('status'),
             'total': updated.get('total'),
             'currency': updated.get('currency', 'USD'),
-            'updated_fields': list(payload.keys()),
+            'updated_fields': updated_fields,
         }
+        if items_out is not None:
+            result['items'] = items_out
+        return result
 
     # Markers used by generate_invoice_footer_with_share_links to make the
     # links block idempotent — if the markers are present, replace between

@@ -383,3 +383,50 @@ class UpdatePaymoInvoiceToolTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class EditInvoiceItemsTests(unittest.TestCase):
+    """edit_invoice_items must send every item id back (PUT replaces the list)."""
+
+    def _client(self, puts):
+        items = [
+            {'id': 11, 'seq': 1, 'item': 'Matter', 'quantity': 0.87, 'price_unit': 650,
+             'description': '- Call <em>37 min</em>\n- HAR Analysis <em>15 min</em>'},
+            {'id': 12, 'seq': 2, 'item': 'Other', 'quantity': 1, 'price_unit': 650,
+             'description': 'untouched'},
+        ]
+
+        def fake_request(self, method, endpoint, **kw):
+            if method == 'PUT':
+                puts.append(kw['json'])
+                return {}
+            return {'invoices': [{'id': 5, 'invoiceitems': items}]}
+
+        p = patch.object(PaymoClient, '_request', fake_request)
+        p.start()
+        self.addCleanup(p.stop)
+        return PaymoClient(api_key='test')
+
+    def test_text_replace_keeps_other_items(self):
+        puts = []
+        self._client(puts).edit_invoice_items(5, text_replace={'HAR Analysis': 'Correspondence'})
+        self.assertEqual(len(puts), 1)
+        sent = puts[0]['items']
+        self.assertEqual([it['id'] for it in sent], [11, 12])
+        self.assertIn('- Correspondence <em>15 min</em>', sent[0]['description'])
+        self.assertEqual(sent[1], {'id': 12})
+
+    def test_edit_by_seq(self):
+        puts = []
+        self._client(puts).edit_invoice_items(5, edits=[{'seq': 2, 'item': 'Renamed'}])
+        self.assertEqual(puts[0]['items'], [{'id': 11}, {'id': 12, 'item': 'Renamed'}])
+
+    def test_unknown_item_raises(self):
+        with self.assertRaises(ValueError):
+            self._client([]).edit_invoice_items(5, edits=[{'id': 99, 'item': 'x'}])
+
+    def test_nothing_to_change_raises(self):
+        puts = []
+        with self.assertRaises(ValueError):
+            self._client(puts).edit_invoice_items(5, text_replace={'nope': 'x'})
+        self.assertEqual(puts, [])
